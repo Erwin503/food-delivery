@@ -4,22 +4,18 @@ import db from '../db/knex';
 import type { RouteDto } from '../dto/route.dto';
 import { AppError } from '../errors/AppError';
 import { AuthRequest } from '../middleware/authMiddleware';
-import { CompanyModel, RouteModel, UserModel } from '../models';
+import { CompanyModel, RouteModel } from '../models';
 import { BUSINESS_TIME_ZONE } from '../utils/businessTime';
-import { toNullableIsoString } from '../utils/dateMapper';
+import { toIsoString, toNullableIsoString } from '../utils/dateMapper';
 import { requireEntity } from '../utils/entityGuards';
 import { parseRequiredId } from '../utils/requestParams';
-import {
-  getNextScheduledRoute,
-  parseWeeklyRouteSchedule,
-  readRouteSchedule,
-} from '../utils/routeSchedule';
+import { routeTimingColumns } from '../utils/routeQueries';
+import { parseWeeklyRouteSchedule, readOneTimeRouteTimes, resolveRouteOccurrence } from '../utils/routeSchedule';
 import { requireAuthenticatedUser } from '../utils/userQueries';
 
 const routeColumns = [
   'id',
   'name',
-  'schedule',
   'description',
   'created_at',
   'updated_at',
@@ -28,6 +24,8 @@ const routeColumns = [
 
 const companyColumns = ['id', 'name'] as const;
 const lastRouteFilterTime = Date.parse('9999-12-31T23:59:59.999Z');
+const maxMysqlTimestampSeconds = 2147483647;
+const routeTimestampPattern = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i;
 
 const isOmittedValue = (value: unknown): boolean =>
   value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
@@ -51,6 +49,26 @@ const parseRouteFilterDate = (value: string): Date => {
   return date;
 };
 
+const parseRouteTimestamp = (value: unknown): number => {
+  const match = typeof value === 'string' ? routeTimestampPattern.exec(value) : null;
+  if (!match) {
+    throw new AppError('Route dates must be valid ISO date strings', 400);
+  }
+
+  const [dateTime, day] = match;
+  const midnight = new Date(`${day}T00:00:00Z`);
+  // Date can normalize an out-of-range day into the following month.
+  if (Number.isNaN(midnight.getTime()) || midnight.toISOString().slice(0, 10) !== day) {
+    throw new AppError('Route dates must be valid ISO date strings', 400);
+  }
+
+  const timestamp = Math.floor(parseRouteDate(dateTime).getTime() / 1000);
+  if (timestamp < 1 || timestamp > maxMysqlTimestampSeconds) {
+    throw new AppError('Route dates are outside the supported timestamp range', 400);
+  }
+  return timestamp;
+};
+
 const rejectAbsoluteRouteTimes = (body: Record<string, unknown>): void => {
   if (body.departureAt !== undefined || body.orderAcceptanceEndsAt !== undefined) {
     throw new AppError('Set route times in schedule', 400);
@@ -62,14 +80,13 @@ const toRouteDto = (
   from: Date,
   companies?: Array<Pick<CompanyModel, 'id' | 'name'>>
 ): RouteDto => {
-  const schedule = readRouteSchedule(route.schedule);
-  const times = getNextScheduledRoute(schedule, from);
+  const { departureAt, orderAcceptanceEndsAt, schedule } = resolveRouteOccurrence(route, from);
   return {
     id: route.id,
     name: route.name,
-    departureAt: times.departureAt.toISOString(),
-    orderAcceptanceEndsAt: times.orderAcceptanceEndsAt.toISOString(),
-    schedule: { ...schedule, timeZone: BUSINESS_TIME_ZONE },
+    departureAt: toIsoString(departureAt),
+    orderAcceptanceEndsAt: toIsoString(orderAcceptanceEndsAt),
+    ...(schedule && { schedule: { ...schedule, timeZone: BUSINESS_TIME_ZONE } }),
     description: route.description,
     createdAt: toNullableIsoString(route.created_at),
     updatedAt: toNullableIsoString(route.updated_at),
@@ -154,7 +171,7 @@ const requireRoute = async (id: number, trx?: Knex.Transaction): Promise<RouteMo
   requireEntity(
     () => {
       const query = (trx ?? db)<RouteModel>('routes')
-        .select(...routeColumns)
+        .select(...routeColumns, ...routeTimingColumns(trx ?? db, 'routes'))
         .where({ id })
         .whereNull('deleted_at');
       return (trx ? query.forUpdate() : query).first();
@@ -201,11 +218,17 @@ export const getRoutes = async (req: AuthRequest, res: Response, next: NextFunct
     const dateFrom = req.query.dateFrom ? parseRouteFilterDate(String(req.query.dateFrom)) : null;
     const dateTo = req.query.dateTo ? parseRouteFilterDate(String(req.query.dateTo)) : null;
     const from = dateFrom ?? new Date(Date.now() + 1);
-    const activeRoutes = await db<RouteModel>('routes').select(...routeColumns).whereNull('deleted_at');
+    const activeRoutes = await db<RouteModel>('routes')
+      .select(...routeColumns, ...routeTimingColumns(db, 'routes'))
+      .whereNull('deleted_at');
 
     const routes = activeRoutes
       .map((route) => toRouteDto(route, from))
-      .filter((route) => Date.parse(route.departureAt) <= (dateTo?.getTime() ?? lastRouteFilterTime))
+      .filter((route) => {
+        const departure = Date.parse(route.departureAt);
+        return departure >= (dateFrom?.getTime() ?? -Infinity) &&
+          departure <= (dateTo?.getTime() ?? lastRouteFilterTime);
+      })
       .sort((left, right) => left.departureAt.localeCompare(right.departureAt));
     res.json(routes);
   } catch (error) {
@@ -273,10 +296,6 @@ export const updateRoute = async (req: AuthRequest, res: Response, next: NextFun
       updated_at: new Date(),
     };
 
-    rejectAbsoluteRouteTimes(req.body);
-    if (req.body.schedule !== undefined) {
-      patch.schedule = JSON.stringify(parseWeeklyRouteSchedule(req.body.schedule));
-    }
     if (!isOmittedValue(req.body.name)) {
       patch.name = req.body.name;
     }
@@ -285,7 +304,34 @@ export const updateRoute = async (req: AuthRequest, res: Response, next: NextFun
     }
 
     await db.transaction(async (trx) => {
-      await requireRoute(routeId, trx);
+      const current = await requireRoute(routeId, trx);
+      if (current.schedule !== null) {
+        rejectAbsoluteRouteTimes(req.body);
+        if (req.body.schedule !== undefined) {
+          patch.schedule = JSON.stringify(parseWeeklyRouteSchedule(req.body.schedule));
+        }
+      } else {
+        if (req.body.schedule !== undefined) {
+          throw new AppError('One-time routes use absolute route times', 400);
+        }
+        const { departureAt, orderAcceptanceEndsAt } = req.body;
+        const updateDeparture = !isOmittedValue(departureAt);
+        const updateCutoff = !isOmittedValue(orderAcceptanceEndsAt);
+        if (updateDeparture || updateCutoff) {
+          const currentTimes = readOneTimeRouteTimes(current);
+          const departure = updateDeparture
+            ? parseRouteTimestamp(departureAt)
+            : currentTimes.departureAt.getTime() / 1000;
+          const cutoff = updateCutoff
+            ? parseRouteTimestamp(orderAcceptanceEndsAt)
+            : currentTimes.orderAcceptanceEndsAt.getTime() / 1000;
+          if (cutoff >= departure) {
+            throw new AppError('Order acceptance end time must be before departure time', 400);
+          }
+          if (updateDeparture) patch.departure_at = trx.raw('FROM_UNIXTIME(?)', [departure]);
+          if (updateCutoff) patch.order_acceptance_ends_at = trx.raw('FROM_UNIXTIME(?)', [cutoff]);
+        }
+      }
       await trx('routes').where({ id: routeId }).update(patch);
 
       if (!isOmittedValue(req.body.companyIds)) {

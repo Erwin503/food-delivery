@@ -5,7 +5,7 @@ export interface RouteDto {
   name: string;
   departureAt: string;
   orderAcceptanceEndsAt: string;
-  schedule: WeeklyRouteSchedule & { timeZone: string };
+  schedule?: WeeklyRouteSchedule & { timeZone: string };
   description: string | null;
   createdAt: string | null;
   updatedAt: string | null;
@@ -22,12 +22,16 @@ export interface CreateRouteDto {
   companyIds?: number[];
 }
 
-export interface UpdateRouteDto {
+interface UpdateRouteFields {
   name?: string;
-  schedule?: WeeklyRouteSchedule;
   description?: string | null;
   companyIds?: number[];
 }
+
+export type UpdateRouteDto = UpdateRouteFields & (
+  | { schedule?: WeeklyRouteSchedule; departureAt?: never; orderAcceptanceEndsAt?: never }
+  | { schedule?: never; departureAt?: string; orderAcceptanceEndsAt?: string }
+);
 
 export interface AssignRouteCompanyDto {
   companyId: number;

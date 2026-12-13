@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { down, up } from '../../migrations/20261125020000_require_weekly_route_schedules';
+import { down as requireSchedules, up as restoreOneTimeRoutes } from '../../migrations/20261213010000_restore_one_time_routes';
 import db from '../../src/db/knex';
 import { BUSINESS_TIME_ZONE } from '../../src/utils/businessTime';
 import { generateToken } from '../../src/utils/generateToken';
@@ -430,7 +431,74 @@ serialTest('POST /api/routes rejects missing or invalid schedules and absolute r
   }
 });
 
-test('Migration converts historical routes and snapshots without changing existing schedules or assignments', {
+serialTest('Existing one-time routes keep their dates and can be updated and deleted', async () => {
+  const departureAt = '2026-03-20T10:00:30.000Z';
+  const orderAcceptanceEndsAt = '2026-03-19T15:00:10.000Z';
+  await db('routes').where({ id: 2 }).update({
+    schedule: null,
+    departure_at: db.raw('FROM_UNIXTIME(?)', [Date.parse(departureAt) / 1000]),
+    order_acceptance_ends_at: db.raw('FROM_UNIXTIME(?)', [Date.parse(orderAcceptanceEndsAt) / 1000]),
+  });
+  const loadOrderTimes = () => db('orders').where({ id: 1 }).first('route_departure_unix', 'route_acceptance_ends_unix');
+  const orderTimes = await loadOrderTimes();
+  const { server, baseUrl } = await startTestServer();
+
+  try {
+    const headers = { Authorization: `Bearer ${adminToken()}`, 'Content-Type': 'application/json' };
+    const request = (path: string, method = 'GET', body?: object) =>
+      fetch(`${baseUrl}/api/routes${path}`, { method, headers, body: body && JSON.stringify(body) });
+    const getOneTimeRoute = async (filters: Record<string, string> = {}) => {
+      const response = await request(`?${new URLSearchParams(filters)}`);
+      assert.equal(response.status, 200);
+      return (await response.json()).find((item: { id: number }) => item.id === 2);
+    };
+    const detailResponse = await request('/2');
+    assert.equal(detailResponse.status, 200);
+    const detail = await detailResponse.json();
+    assert.equal(detail.departureAt, departureAt);
+    assert.equal(detail.orderAcceptanceEndsAt, orderAcceptanceEndsAt);
+    assert.equal(detail.schedule, undefined);
+    assert.deepEqual(detail.companies.map((company: { id: number }) => company.id), [1]);
+    assert.equal((await getOneTimeRoute()).departureAt, departureAt);
+    assert.equal((await getOneTimeRoute({ dateFrom: departureAt, dateTo: departureAt })).departureAt, departureAt);
+    assert.equal(await getOneTimeRoute({ dateTo: '2026-03-20T10:00:29.999Z' }), undefined);
+    assert.equal(await getOneTimeRoute({ dateFrom: '2026-03-27T00:00:00Z' }), undefined);
+
+    const edited = await request('/2', 'PUT', {
+      name: 'Разовый рейс после правки', departureAt: '2026-03-20T14:00:45+03:00', companyIds: [1],
+    });
+    assert.equal(edited.status, 200);
+    const route = await edited.json();
+    assert.equal(route.name, 'Разовый рейс после правки');
+    assert.equal(route.departureAt, '2026-03-20T11:00:45.000Z');
+    assert.equal(route.orderAcceptanceEndsAt, orderAcceptanceEndsAt);
+    assert.equal(route.schedule, undefined);
+    assert.deepEqual(route.companies, detail.companies);
+
+    for (const invalid of [
+      { orderAcceptanceEndsAt: route.departureAt },
+      { orderAcceptanceEndsAt: '2026-02-31T10:00:00Z' },
+      { departureAt: '2026-04-31T10:00:00+03:00' },
+      { departureAt: '2026-04-21T10:00:00' },
+      { departureAt: 'not-a-date' },
+      { departureAt: '2040-01-01T10:00:00Z' },
+      { schedule: weekdaySchedule },
+    ]) {
+      assert.equal((await request('/2', 'PUT', invalid)).status, 400, JSON.stringify(invalid));
+    }
+    const unchanged = await (await request('/2')).json();
+    assert.equal(unchanged.departureAt, route.departureAt);
+    assert.equal(unchanged.orderAcceptanceEndsAt, route.orderAcceptanceEndsAt);
+    assert.equal((await request('/2', 'DELETE')).status, 204);
+    assert.equal((await request('/2')).status, 404);
+    assert.equal(await getOneTimeRoute(), undefined);
+    assert.deepEqual(await loadOrderTimes(), orderTimes);
+  } finally {
+    await stopTestServer(server);
+  }
+});
+
+test('Migrations preserve historical dates, orders, assignments and edited weekly schedules', {
   concurrency: false,
   skip: BUSINESS_TIME_ZONE !== 'Europe/Moscow',
 }, async () => {
@@ -452,10 +520,13 @@ test('Migration converts historical routes and snapshots without changing existi
       deleted_at: deleted ? new Date() : null,
     });
 
-  let schemaNeedsUpgrade = false;
+  let needsWeeklyUpgrade = false;
+  let needsOneTimeRestore = false;
   try {
+    await requireSchedules(db);
+    needsOneTimeRestore = true;
     await down(db);
-    schemaNeedsUpgrade = true;
+    needsWeeklyUpgrade = true;
     const newRouteAnchors = await db('routes').where({ id: 2 }).first('departure_at', 'order_acceptance_ends_at');
     assert.ok(newRouteAnchors.departure_at);
     assert.ok(newRouteAnchors.order_acceptance_ends_at);
@@ -465,7 +536,7 @@ test('Migration converts historical routes and snapshots without changing existi
     await db('orders').where({ id: 3 }).update({ route_acceptance_ends_unix: null });
 
     await up(db);
-    schemaNeedsUpgrade = false;
+    needsWeeklyUpgrade = false;
 
     const routes = await db('routes').select('id', 'schedule', 'deleted_at').orderBy('id');
     assert.deepEqual(routes.map((route) => readRouteSchedule(route.schedule)), [
@@ -494,13 +565,47 @@ test('Migration converts historical routes and snapshots without changing existi
     });
     await db('routes').where({ id: 2 }).update({ schedule: JSON.stringify(originalWeekly) });
 
+    const [editedId] = await db('routes').insert({
+      name: 'Изменённый рейс',
+      schedule: JSON.stringify(weekdaySchedule),
+      schedule_migrated_from_legacy: true,
+      departure_at: db.raw('FROM_UNIXTIME(?)', [activeDeparture]),
+      order_acceptance_ends_at: db.raw('FROM_UNIXTIME(?)', [activeCutoff]),
+    });
+    await restoreOneTimeRoutes(db);
+    needsOneTimeRestore = false;
+
+    const restored = await db('routes').select('id', 'schedule', 'deleted_at', 'schedule_migrated_from_legacy',
+      db.raw('UNIX_TIMESTAMP(departure_at) as departure_unix'),
+      db.raw('UNIX_TIMESTAMP(order_acceptance_ends_at) as acceptance_ends_unix')).orderBy('id');
+    assert.deepEqual(restored.map((route) => route.id), [1, 2, 3, editedId]);
+    assert.equal(restored[0].schedule, null);
+    assert.equal(Number(restored[0].departure_unix), activeDeparture);
+    assert.equal(Number(restored[0].acceptance_ends_unix), activeCutoff);
+    assert.equal(restored[2].schedule, null);
+    assert.equal(Number(restored[2].departure_unix), archivedDeparture);
+    assert.equal(Number(restored[2].acceptance_ends_unix), archivedCutoff);
+    assert.ok(restored[2].deleted_at);
+    assert.deepEqual(readRouteSchedule(restored[1].schedule), originalWeekly);
+    assert.deepEqual(readRouteSchedule(restored[3].schedule), weekdaySchedule);
+    assert.equal(Number(restored[3].schedule_migrated_from_legacy), 1);
+    assert.deepEqual(await assignments(), oldAssignments);
+    assert.deepEqual(
+      await db('orders').select('id', 'route_departure_unix', 'route_acceptance_ends_unix').orderBy('id'),
+      orders,
+    );
+
+    await requireSchedules(db);
+    needsOneTimeRestore = true;
     await down(db);
-    schemaNeedsUpgrade = true;
+    needsWeeklyUpgrade = true;
     const downgraded = await db('routes').select('schedule').orderBy('id');
     assert.equal(downgraded[0].schedule, null);
     assert.deepEqual(readRouteSchedule(downgraded[1].schedule), originalWeekly);
     assert.equal(downgraded[2].schedule, null);
+    assert.deepEqual(readRouteSchedule(downgraded[3].schedule), weekdaySchedule);
   } finally {
-    if (schemaNeedsUpgrade) await up(db);
+    if (needsWeeklyUpgrade) await up(db);
+    if (needsOneTimeRestore) await restoreOneTimeRoutes(db);
   }
 });

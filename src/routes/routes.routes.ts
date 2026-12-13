@@ -103,7 +103,6 @@ router.get(
  *         - name
  *         - departureAt
  *         - orderAcceptanceEndsAt
- *         - schedule
  *         - createdAt
  *         - updatedAt
  *       properties:
@@ -114,13 +113,15 @@ router.get(
  *         departureAt:
  *           type: string
  *           format: date-time
- *           description: Absolute departure for the selected occurrence of the weekly route.
+ *           description: Departure of the selected weekly occurrence or the stored one-time route.
  *         orderAcceptanceEndsAt:
  *           type: string
  *           format: date-time
- *           description: Absolute cutoff for the same occurrence.
+ *           description: Absolute cutoff for that departure.
  *         schedule:
- *           $ref: '#/components/schemas/WeeklyRouteSchedule'
+ *           description: Present for weekly routes.
+ *           allOf:
+ *             - $ref: '#/components/schemas/WeeklyRouteSchedule'
  *         description:
  *           type: string
  *           nullable: true
@@ -136,7 +137,7 @@ router.get(
  *             $ref: '#/components/schemas/RouteCompany'
  *     CreateRouteRequest:
  *       type: object
- *       description: A company can belong to only one active route.
+ *       description: New routes require a weekly schedule. A company can belong to only one active route.
  *       required:
  *         - name
  *         - schedule
@@ -159,16 +160,24 @@ router.get(
  *             type: integer
  *     UpdateRouteRequest:
  *       type: object
- *       description: Omitting schedule preserves the existing weekly schedule. A supplied schedule replaces it.
+ *       description: Weekly routes accept a replacement schedule. Existing one-time routes accept absolute timestamps. Omitted timing fields keep their current values.
  *       not:
  *         anyOf:
- *           - required: [departureAt]
- *           - required: [orderAcceptanceEndsAt]
+ *           - required: [schedule, departureAt]
+ *           - required: [schedule, orderAcceptanceEndsAt]
  *       properties:
  *         name:
  *           type: string
  *         schedule:
  *           $ref: '#/components/schemas/WeeklyRouteSchedule'
+ *         departureAt:
+ *           type: string
+ *           format: date-time
+ *           description: Departure of an existing one-time route.
+ *         orderAcceptanceEndsAt:
+ *           type: string
+ *           format: date-time
+ *           description: Cutoff of an existing one-time route, strictly earlier than departureAt.
  *         description:
  *           type: string
  *           nullable: true
@@ -191,7 +200,7 @@ router.get(
  * /routes:
  *   get:
  *     summary: List delivery routes
- *     description: Weekly routes are represented by their first departure on or after dateFrom, or by their next departure if dateFrom is omitted. dateTo is an inclusive upper bound.
+ *     description: Weekly routes use their first departure on or after dateFrom, or their next departure when dateFrom is omitted. One-time routes use their stored dates, including past dates if dateFrom is omitted. Both bounds are inclusive.
  *     tags: [Routes]
  *     security:
  *       - bearerAuth: []
@@ -225,7 +234,7 @@ router.get('/routes', authenticateToken, checkRole(['admin']), getRoutes);
  * /routes/{id}:
  *   get:
  *     summary: Get one route with assigned companies
- *     description: A weekly route includes the absolute times for its next departure.
+ *     description: A weekly route includes the absolute times for its next departure. A one-time route retains its stored dates.
  *     tags: [Routes]
  *     security:
  *       - bearerAuth: []
@@ -249,7 +258,7 @@ router.get('/routes/:id', authenticateToken, checkRole(['admin']), getRouteById)
  * @swagger
  * /routes:
  *   post:
- *     summary: Create a new delivery route
+ *     summary: Create a weekly delivery route
  *     tags: [Routes]
  *     security:
  *       - bearerAuth: []
@@ -278,6 +287,7 @@ router.post('/routes', authenticateToken, checkRole(['admin']), createRoute);
  * /routes/{id}:
  *   put:
  *     summary: Update route fields and assigned companies
+ *     description: Timing updates use the existing route type. This operation preserves that type.
  *     tags: [Routes]
  *     security:
  *       - bearerAuth: []
@@ -301,7 +311,7 @@ router.post('/routes', authenticateToken, checkRole(['admin']), createRoute);
  *             schema:
  *               $ref: '#/components/schemas/Route'
  *       400:
- *         description: Missing or invalid route schedule or unsupported absolute route times
+ *         description: Invalid timing values or fields incompatible with the route type
  *       409:
  *         description: One or more companies are already assigned to another route
  */

@@ -2,10 +2,11 @@ import { NextFunction, Response } from 'express';
 import db from '../db/knex';
 import { AppError } from '../errors/AppError';
 import { AuthRequest } from '../middleware/authMiddleware';
-import { RouteModel } from '../models/route.model';
+import { RouteTimingRow } from '../models/route.model';
 import { BUSINESS_TIME_ZONE, BusinessDay, getBusinessDay, getBusinessDayForDate } from '../utils/businessTime';
 import { applyReportFont, createPdfBuffer, createZipArchive, sendPdf, sendZip } from '../utils/reportFiles';
-import { getNextScheduledRoute, readRouteSchedule } from '../utils/routeSchedule';
+import { routeTimingColumns } from '../utils/routeQueries';
+import { resolveRouteOccurrence } from '../utils/routeSchedule';
 import { requireAuthenticatedUser } from '../utils/userQueries';
 
 type TodayOrderRow = {
@@ -111,11 +112,12 @@ const ensurePageSpace = (doc: PDFKit.PDFDocument, minY: number) => {
 
 const reportOrdersQuery = async ({ start, end }: BusinessDay) => {
   const yesterday = getBusinessDay(new Date(start.getTime() - 1));
-  const schedules = await db<RouteModel>('routes').whereNull('deleted_at').select('schedule');
+  const routes = await db<RouteTimingRow>('routes').whereNull('deleted_at')
+    .select(...routeTimingColumns(db, 'routes'));
   let lastDeparture: Date | undefined;
-  for (const { schedule } of schedules) {
-    const { departureAt } = getNextScheduledRoute(readRouteSchedule(schedule), yesterday.start);
-    if (departureAt < start && (!lastDeparture || departureAt > lastDeparture)) {
+  for (const route of routes) {
+    const { departureAt } = resolveRouteOccurrence(route, yesterday.start);
+    if (departureAt >= yesterday.start && departureAt < start && (!lastDeparture || departureAt > lastDeparture)) {
       lastDeparture = departureAt;
     }
   }

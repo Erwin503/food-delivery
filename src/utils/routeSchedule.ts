@@ -1,5 +1,5 @@
 import { AppError } from '../errors/AppError';
-import type { RouteModel, WeeklyRouteSchedule } from '../models/route.model';
+import type { RouteTimingRow, WeeklyRouteSchedule } from '../models/route.model';
 import { BUSINESS_TIME_ZONE, getBusinessDateKey } from './businessTime';
 
 const MINUTE_MS = 60 * 1000;
@@ -152,8 +152,35 @@ export const getNextOrderableRoute = (
   return next.orderAcceptanceEndsAt > now ? next : undefined;
 };
 
-export const readRouteSchedule = (value: RouteModel['schedule']): WeeklyRouteSchedule =>
+export const readRouteSchedule = (value: WeeklyRouteSchedule | string): WeeklyRouteSchedule =>
   typeof value === 'string' ? JSON.parse(value) as WeeklyRouteSchedule : value;
+
+export const readOneTimeRouteTimes = (route: RouteTimingRow): RouteTimes => {
+  const { departure_unix, acceptance_ends_unix } = route;
+  if (departure_unix === null || acceptance_ends_unix === null) {
+    throw new Error('One-time route is missing its original dates');
+  }
+  return {
+    departureAt: new Date(Number(departure_unix) * 1000),
+    orderAcceptanceEndsAt: new Date(Number(acceptance_ends_unix) * 1000),
+  };
+};
+
+export const resolveRouteOccurrence = (route: RouteTimingRow, from: Date): RouteTimes & {
+  schedule?: WeeklyRouteSchedule;
+} => {
+  if (route.schedule === null) return readOneTimeRouteTimes(route);
+
+  const schedule = readRouteSchedule(route.schedule);
+  return { ...getNextScheduledRoute(schedule, from), schedule };
+};
+
+export const getOrderableRouteOccurrence = (route: RouteTimingRow, now: Date): RouteTimes | undefined => {
+  if (route.schedule !== null) return getNextOrderableRoute(readRouteSchedule(route.schedule), now);
+
+  const times = readOneTimeRouteTimes(route);
+  return times.departureAt > now && times.orderAcceptanceEndsAt > now ? times : undefined;
+};
 
 export const weeklyScheduleFromOccurrence = (
   departureAt: Date,

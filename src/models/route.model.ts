@@ -7,9 +7,14 @@ export interface WeeklyRouteSchedule {
   orderAcceptanceDaysBefore?: number;
 }
 
-export interface RouteModel extends SoftDeleteColumns {
+export interface RouteTimingRow {
+  schedule: WeeklyRouteSchedule | string | null;
+  departure_unix: number | string | null;
+  acceptance_ends_unix: number | string | null;
+}
+
+export interface RouteModel extends SoftDeleteColumns, RouteTimingRow {
   id: number;
   name: string;
-  schedule: WeeklyRouteSchedule | string;
   description: string | null;
 }

@@ -150,6 +150,20 @@ serialTest('All reports share the selected date, order window and exclusion rule
     await checkReports(true);
     await db('orders').where({ id: 2 }).update({ created_at: previousDeparture });
     await checkReports(false);
+
+    await db('routes').where({ id: 3 }).update({
+      schedule: null,
+      departure_at: previousDeparture,
+      order_acceptance_ends_at: fromOffset(yesterday, 11 * 3600),
+    });
+    await checkReports(false);
+    const priorWeek = getBusinessDayForDate('2026-04-10')!;
+    await db('routes').where({ id: 3 }).update({
+      departure_at: fromOffset(priorWeek, 13 * 3600),
+      order_acceptance_ends_at: fromOffset(priorWeek, 11 * 3600),
+    });
+    await checkReports(true);
+
     await db('orders').where({ id: 2 }).update({ created_at: cutoff });
     await checkReports(false);
     await db('orders').where({ id: 2 }).update({ created_at: validCreatedAt, status: 'cancelled' });

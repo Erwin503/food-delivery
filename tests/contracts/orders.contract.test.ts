@@ -1212,3 +1212,46 @@ test('An eight-day cutoff books the first weekly departure still accepting order
     await stopTestServer(server);
   }
 });
+
+serialTest('A one-time route accepts orders for its stored departure only', async () => {
+  const { server, baseUrl } = await startTestServer();
+  const originalNow = Date.now;
+  const departure = Date.parse('2026-11-27T10:00:30Z');
+  const cutoff = Date.parse('2026-11-27T09:00:10Z');
+
+  try {
+    await db('orders').where({ id: 1 }).update({
+      created_at: db.raw('FROM_UNIXTIME(?)', [Date.parse('2026-11-26T08:00:00Z') / 1000]),
+      order_day: null,
+    });
+    await db('routes').where({ id: 2 }).update({
+      schedule: null,
+      departure_at: db.raw('FROM_UNIXTIME(?)', [departure / 1000]),
+      order_acceptance_ends_at: db.raw('FROM_UNIXTIME(?)', [cutoff / 1000]),
+    });
+
+    const createOrder = () => fetch(`${baseUrl}/api/orders`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${employeeToken()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items: [{ dishId: 1, qty: 1 }] }),
+    });
+    Date.now = () => cutoff;
+    assert.equal((await createOrder()).status, 409);
+
+    Date.now = () => cutoff - 60_000;
+    const accepted = await createOrder();
+    assert.equal(accepted.status, 201);
+    const { id } = await accepted.json();
+    const order = await db('orders').where({ id }).first();
+    assert.equal(Number(order.route_departure_unix), departure / 1000);
+    assert.equal(Number(order.route_acceptance_ends_unix), cutoff / 1000);
+
+    Date.now = () => cutoff - 60_000 + 7 * 86400_000;
+    const expired = await createOrder();
+    assert.equal(expired.status, 409);
+    assert.equal((await expired.json()).message, 'No active route is available for this company');
+  } finally {
+    Date.now = originalNow;
+    await stopTestServer(server);
+  }
+});

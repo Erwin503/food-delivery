@@ -18,7 +18,8 @@ import { toNullableIsoString } from '../utils/dateMapper';
 import { requireEntity } from '../utils/entityGuards';
 import { calculateOrderBilling } from '../utils/orderBilling';
 import { parseRequiredId } from '../utils/requestParams';
-import { getNextOrderableRoute, readRouteSchedule, RouteTimes } from '../utils/routeSchedule';
+import { routeTimingColumns } from '../utils/routeQueries';
+import { getOrderableRouteOccurrence, RouteTimes } from '../utils/routeSchedule';
 import {
   requireAuthenticatedUser,
   USER_COLUMNS,
@@ -61,8 +62,6 @@ const dishColumns = [
   'deleted_at',
 ] as const;
 
-const orderRouteColumns = ['id', 'schedule'] as const;
-
 const orderReadTransaction = { isolationLevel: 'repeatable read' } as const;
 
 const hasActiveSubscription = (
@@ -99,7 +98,7 @@ type DetailedOrderItem = OrderItemWithDishName & {
   dish_available_weekdays: DishModel['available_weekdays'];
 };
 
-type OrderRoute = Pick<RouteModel, typeof orderRouteColumns[number]>;
+type OrderRoute = Pick<RouteModel, 'id' | 'schedule' | 'departure_unix' | 'acceptance_ends_unix'>;
 
 const getSavedOrderRouteTimes = (order: OrderModel): RouteTimes => ({
   departureAt: new Date(Number(order.route_departure_unix) * 1000),
@@ -257,7 +256,7 @@ const loadCompany = async (id: number, connection = db): Promise<{ id: number; a
 
 const selectOrderRoute = (id: number, connection = db) =>
   connection<OrderRoute>('routes')
-    .select(...orderRouteColumns)
+    .select('id', ...routeTimingColumns(connection, 'routes'))
     .where({ id })
     .whereNull('deleted_at');
 
@@ -268,12 +267,12 @@ const getAvailableRouteForCompany = async (
 ): Promise<OrderRoute | undefined> => {
   const route = await connection<OrderRoute>('routes as r')
     .join('route_companies as rc', 'rc.route_id', 'r.id')
-    .select(...orderRouteColumns.map((column) => `r.${column}`))
+    .select('r.id', ...routeTimingColumns(connection, 'r'))
     .where('rc.company_id', companyId)
     .whereNull('r.deleted_at')
     .first();
 
-  return route && getNextOrderableRoute(readRouteSchedule(route.schedule), now) ? route : undefined;
+  return route && getOrderableRouteOccurrence(route, now) ? route : undefined;
 };
 
 const normalizeRequestedItems = (items: RequestedOrderItem[]): RequestedOrderItem[] => {
@@ -785,7 +784,7 @@ export const createOrder = async (req: AuthRequest, res: Response, next: NextFun
       if (!route || !assignment) {
         throw new AppError('No active route is available for this company', 409);
       }
-      const occurrence = getNextOrderableRoute(readRouteSchedule(route.schedule), now);
+      const occurrence = getOrderableRouteOccurrence(route, now);
       if (!occurrence) {
         throw new AppError('Order acceptance time has ended for this route', 409);
       }
