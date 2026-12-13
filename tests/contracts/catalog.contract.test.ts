@@ -320,7 +320,7 @@ serialTest('POST /api/dishes creates a dish for manager or admin', async () => {
     form.set('description', 'Огурец, томат, фета.');
     form.set('basePriceCents', '52900');
     form.set('discountPriceCents', '47900');
-    form.set('isActive', 'true');
+    form.set('isActive', 'false');
     // Omitted availableWeekdays must default to every day.
     form.set('image', new Blob(['fake-image'], { type: 'image/png' }), 'dish.png');
 
@@ -335,14 +335,46 @@ serialTest('POST /api/dishes creates a dish for manager or admin', async () => {
     assert.equal(response.status, 201);
     const payload = await response.json();
     assert.equal(payload.name, 'Греческий салат');
+    assert.equal(payload.isActive, false);
     assert.match(payload.imageUrl, /^\/uploads\/catalog\/.+\.png$/);
 
     const dish = await db('dishes').where({ name: 'Греческий салат' }).first();
     assert.ok(dish);
     assert.equal(dish.category_id, 2);
+    assert.equal(Number(dish.is_active), 0);
     assert.equal(typeof dish.image_url, 'string');
     const weekdays = typeof dish.available_weekdays === 'string' ? JSON.parse(dish.available_weekdays) : dish.available_weekdays;
     assert.deepEqual(weekdays, [1, 2, 3, 4, 5, 6, 7]);
+  } finally {
+    await stopTestServer(server);
+  }
+});
+
+serialTest('POST /api/dishes accepts JSON false and defaults to true when omitted', async () => {
+  const { server, baseUrl } = await startTestServer();
+
+  try {
+    const createDish = (fields: object) => fetch(`${baseUrl}/api/dishes`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken()}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ categoryId: 3, basePriceCents: 13000, discountPriceCents: 11000, ...fields }),
+    });
+
+    const inactive = await createDish({ name: 'Лимонад без наличия', isActive: false });
+    assert.equal(inactive.status, 201);
+    assert.equal((await inactive.json()).isActive, false);
+
+    const defaultActive = await createDish({ name: 'Лимонад в наличии' });
+    assert.equal(defaultActive.status, 201);
+    assert.equal((await defaultActive.json()).isActive, true);
+
+    const invalidName = 'Лимонад с неверным признаком наличия';
+    const invalid = await createDish({ name: invalidName, isActive: 1 });
+    assert.equal(invalid.status, 400);
+    assert.equal(await db('dishes').where({ name: invalidName }).first(), undefined);
+
+    const scalarWeekday = await createDish({ name: invalidName, availableWeekdays: '1' });
+    assert.equal(scalarWeekday.status, 400);
   } finally {
     await stopTestServer(server);
   }
@@ -377,6 +409,59 @@ serialTest('PUT /api/dishes/:id partially updates a dish', async () => {
     const dish = await db('dishes').where({ id: 5 }).first();
     const weekdays = typeof dish.available_weekdays === 'string' ? JSON.parse(dish.available_weekdays) : dish.available_weekdays;
     assert.deepEqual(weekdays, [1, 3, 5]);
+  } finally {
+    await stopTestServer(server);
+  }
+});
+
+serialTest('PUT /api/dishes/:id persists both multipart stock values', async () => {
+  await db('dishes').where({ id: 5 }).update({ is_active: true });
+  const { server, baseUrl } = await startTestServer();
+
+  try {
+    const url = `${baseUrl}/api/dishes/5`;
+    const headers = { Authorization: `Bearer ${adminToken()}` };
+    const updateDish = (isActive?: string, availableWeekdays: number[] = []) => {
+      const form = new FormData();
+      form.set('name', 'Лимонад тархун');
+      if (isActive !== undefined) form.set('isActive', isActive);
+      for (const weekday of availableWeekdays) {
+        form.append('availableWeekdays', String(weekday));
+      }
+      return fetch(url, { method: 'PUT', headers, body: form });
+    };
+    const assertStoredAvailability = async (isActive: boolean, availableWeekdays: number[]) => {
+      const response = await fetch(url, { headers });
+      assert.equal(response.status, 200);
+      const dish = await response.json();
+      assert.equal(dish.isActive, isActive);
+      assert.deepEqual(dish.availableWeekdays, availableWeekdays);
+    };
+
+    const inactive = await updateDish('false', [1]);
+    assert.equal(inactive.status, 200);
+    assert.equal((await inactive.json()).isActive, false);
+    await assertStoredAvailability(false, [1]);
+
+    assert.equal((await updateDish('yes', [5])).status, 400);
+    for (const value of [undefined, '', '  ']) {
+      const omitted = await updateDish(value);
+      assert.equal(omitted.status, 200);
+      assert.equal((await omitted.json()).isActive, false);
+    }
+    const nullFlag = await fetch(url, {
+      method: 'PUT',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isActive: null }),
+    });
+    assert.equal(nullFlag.status, 200);
+    assert.equal((await nullFlag.json()).isActive, false);
+    await assertStoredAvailability(false, [1]);
+
+    const active = await updateDish('true', [1, 3]);
+    assert.equal(active.status, 200);
+    assert.equal((await active.json()).isActive, true);
+    await assertStoredAvailability(true, [1, 3]);
   } finally {
     await stopTestServer(server);
   }

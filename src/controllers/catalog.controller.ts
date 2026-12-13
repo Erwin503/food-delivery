@@ -50,6 +50,12 @@ const hasActiveSubscription = (user?: UserSubscriptionRow | null): boolean =>
 const isOmittedValue = (value: unknown): boolean =>
   value === undefined || value === null || (typeof value === 'string' && value.trim() === '');
 
+const parseDishIsActive = (value: unknown): boolean => {
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  throw new AppError('isActive must be true or false', 400);
+};
+
 const parseAvailableWeekdays = (value: unknown): number[] => {
   let parsed = value;
 
@@ -72,6 +78,13 @@ const parseAvailableWeekdays = (value: unknown): number[] => {
   }
 
   return weekdays;
+};
+
+const parseRequestWeekdays = (req: Request): number[] => {
+  const weekdays = req.body.availableWeekdays;
+  const isSingleMultipartDay = req.is('multipart/form-data') &&
+    typeof weekdays === 'string' && /^[1-7]$/.test(weekdays);
+  return parseAvailableWeekdays(isSingleMultipartDay ? [weekdays] : weekdays);
 };
 
 const readAvailableWeekdays = (value: unknown): number[] => {
@@ -481,10 +494,10 @@ export const createDish = async (req: Request, res: Response, next: NextFunction
     const imageUrl = req.file ? buildUploadedFileUrl(req.file.filename) : null;
     const basePriceCents = Number(req.body.basePriceCents);
     const discountPriceCents = Number(req.body.discountPriceCents);
-    const isActive = req.body.isActive === undefined ? true : Boolean(req.body.isActive);
+    const isActive = req.body.isActive === undefined ? true : parseDishIsActive(req.body.isActive);
     const availableWeekdays = isOmittedValue(req.body.availableWeekdays)
       ? ALL_WEEKDAYS
-      : parseAvailableWeekdays(req.body.availableWeekdays);
+      : parseRequestWeekdays(req);
 
     if (
       !categoryId ||
@@ -584,11 +597,11 @@ export const updateDish = async (req: Request, res: Response, next: NextFunction
     }
 
     if (!isOmittedValue(req.body.isActive)) {
-      patch.is_active = Boolean(req.body.isActive);
+      patch.is_active = parseDishIsActive(req.body.isActive);
     }
 
     if (!isOmittedValue(req.body.availableWeekdays)) {
-      patch.available_weekdays = JSON.stringify(parseAvailableWeekdays(req.body.availableWeekdays));
+      patch.available_weekdays = JSON.stringify(parseRequestWeekdays(req));
     }
 
     const nextBasePriceCents =

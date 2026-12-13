@@ -174,9 +174,6 @@ const router = Router();
  *         description:
  *           type: string
  *           nullable: true
- *         image:
- *           type: string
- *           format: binary
  *         basePriceCents:
  *           type: integer
  *           example: 79900
@@ -185,10 +182,12 @@ const router = Router();
  *           example: 69900
  *         isActive:
  *           type: boolean
+ *           description: For multipart requests, send the text value 'true' or 'false'.
+ *           default: true
  *           example: true
  *         availableWeekdays:
  *           type: array
- *           description: Defaults to all weekdays when omitted on creation.
+ *           description: Defaults to all weekdays when omitted. For multipart requests, send one field per weekday.
  *           items:
  *             type: integer
  *             minimum: 1
@@ -203,17 +202,17 @@ const router = Router();
  *         description:
  *           type: string
  *           nullable: true
- *         image:
- *           type: string
- *           format: binary
  *         basePriceCents:
  *           type: integer
  *         discountPriceCents:
  *           type: integer
  *         isActive:
  *           type: boolean
+ *           nullable: true
+ *           description: Omitted, null, empty, and whitespace-only values keep the current setting. For multipart requests, send the text value 'true' or 'false' to change it.
  *         availableWeekdays:
  *           type: array
+ *           description: For multipart requests, send one field per weekday.
  *           items:
  *             type: integer
  *             minimum: 1
@@ -408,6 +407,15 @@ router.get('/categories/:id/dishes', authenticateToken, getDishesByCategory);
  *       content:
  *         multipart/form-data:
  *           schema:
+ *             allOf:
+ *               - $ref: '#/components/schemas/CreateDishRequest'
+ *               - type: object
+ *                 properties:
+ *                   image:
+ *                     type: string
+ *                     format: binary
+ *         application/json:
+ *           schema:
  *             $ref: '#/components/schemas/CreateDishRequest'
  *     responses:
  *       201:
@@ -416,6 +424,8 @@ router.get('/categories/:id/dishes', authenticateToken, getDishesByCategory);
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Dish'
+ *       400:
+ *         description: Invalid dish fields, including any unsupported isActive value
  *       403:
  *         description: Forbidden
  */
@@ -540,6 +550,15 @@ router.post('/dishes/:id/image', authenticateToken, checkRole(['admin']), catalo
  *       content:
  *         multipart/form-data:
  *           schema:
+ *             allOf:
+ *               - $ref: '#/components/schemas/UpdateDishRequest'
+ *               - type: object
+ *                 properties:
+ *                   image:
+ *                     type: string
+ *                     format: binary
+ *         application/json:
+ *           schema:
  *             $ref: '#/components/schemas/UpdateDishRequest'
  *     responses:
  *       200:
@@ -548,6 +567,8 @@ router.post('/dishes/:id/image', authenticateToken, checkRole(['admin']), catalo
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/Dish'
+ *       400:
+ *         description: Invalid dish fields, including any isActive value besides true, false, or a value treated as omitted
  *       403:
  *         description: Forbidden
  *   delete:
