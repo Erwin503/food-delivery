@@ -1,11 +1,14 @@
+import type { WeeklyRouteSchedule } from '../models/route.model';
+
 export interface RouteDto {
   id: number;
   name: string;
   departureAt: string;
   orderAcceptanceEndsAt: string;
+  schedule?: WeeklyRouteSchedule & { timeZone: string };
   description: string | null;
-  createdAt: string;
-  updatedAt: string;
+  createdAt: string | null;
+  updatedAt: string | null;
   companies?: Array<{
     id: number;
     name: string;
@@ -14,19 +17,21 @@ export interface RouteDto {
 
 export interface CreateRouteDto {
   name: string;
-  departureAt: string;
-  orderAcceptanceEndsAt: string;
+  schedule: WeeklyRouteSchedule;
   description?: string | null;
   companyIds?: number[];
 }
 
-export interface UpdateRouteDto {
+interface UpdateRouteFields {
   name?: string;
-  departureAt?: string;
-  orderAcceptanceEndsAt?: string;
   description?: string | null;
   companyIds?: number[];
 }
+
+export type UpdateRouteDto = UpdateRouteFields & (
+  | { schedule?: WeeklyRouteSchedule; departureAt?: never; orderAcceptanceEndsAt?: never }
+  | { schedule?: never; departureAt?: string; orderAcceptanceEndsAt?: string }
+);
 
 export interface AssignRouteCompanyDto {
   companyId: number;

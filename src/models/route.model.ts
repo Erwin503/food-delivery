@@ -1,9 +1,20 @@
 import { SoftDeleteColumns } from './common.model';
 
-export interface RouteModel extends SoftDeleteColumns {
+export interface WeeklyRouteSchedule {
+  weekdays: number[];
+  departureTime: string;
+  orderAcceptanceEndsTime: string;
+  orderAcceptanceDaysBefore?: number;
+}
+
+export interface RouteTimingRow {
+  schedule: WeeklyRouteSchedule | string | null;
+  departure_unix: number | string | null;
+  acceptance_ends_unix: number | string | null;
+}
+
+export interface RouteModel extends SoftDeleteColumns, RouteTimingRow {
   id: number;
   name: string;
-  departure_at: Date | string;
-  order_acceptance_ends_at: Date | string;
   description: string | null;
 }

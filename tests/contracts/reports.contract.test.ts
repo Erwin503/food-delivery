@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import db from '../../src/db/knex';
 import { lockAndSeedDb, releaseDbTestLock } from '../helpers/db-test-lock';
-import { BUSINESS_TIME_ZONE, BusinessDay, getBusinessDay, getBusinessDayForDate } from '../../src/utils/businessTime';
+import { BUSINESS_TIME_ZONE, BusinessDay, getBusinessDay, getBusinessDayForDate, getBusinessIsoWeekday } from '../../src/utils/businessTime';
 import { generateToken } from '../../src/utils/generateToken';
 import { extractPdfText, findZipEntries, normalizePdfText } from '../helpers/report-file-utils';
 import { startTestServer, stopTestServer } from '../helpers/test-server';
@@ -30,22 +30,30 @@ const assertPdfResponse = async (response: Response): Promise<Buffer> => {
   return body;
 };
 
-const setRoutesToToday = async () => {
+const setOrderDepartures = async () => {
   const today = getBusinessDay();
   const yesterday = getBusinessDay(new Date(today.start.getTime() - 1));
   const routeTimes = (day: BusinessDay, hours: number) => ({
-    departure_at: db.raw('FROM_UNIXTIME(?)', [day.start.getTime() / 1000 + hours * 3600]),
-    order_acceptance_ends_at: db.raw('FROM_UNIXTIME(?)', [day.start.getTime() / 1000 + (hours - 2) * 3600]),
+    route_departure_unix: day.start.getTime() / 1000 + hours * 3600,
+    route_acceptance_ends_unix: day.start.getTime() / 1000 + (hours - 2) * 3600,
+    created_at: db.raw('FROM_UNIXTIME(?)', [day.start.getTime() / 1000 + 3600]),
   });
 
-  await db('routes').where({ id: 1 }).update(routeTimes(today, 10));
-  await db('routes').where({ id: 2 }).update(routeTimes(today, 13));
-  await db('routes').where({ id: 3 }).update(routeTimes(yesterday, 13));
+  await db('routes').update({
+    schedule: JSON.stringify({
+      weekdays: [getBusinessIsoWeekday(today.start)],
+      departureTime: '10:00',
+      orderAcceptanceEndsTime: '08:00',
+    }),
+  });
+  await db('orders').where({ id: 1 }).update(routeTimes(today, 13));
+  await db('orders').where({ id: 2 }).update(routeTimes(today, 10));
+  await db('orders').where({ id: 3 }).update(routeTimes(yesterday, 13));
 };
 
 test.beforeEach(async () => {
   await lockAndSeedDb(db);
-  await setRoutesToToday();
+  await setOrderDepartures();
 });
 
 test.afterEach(() => {
@@ -114,15 +122,16 @@ serialTest('All reports share the selected date, order window and exclusion rule
   const previousDeparture = fromOffset(yesterday, 13 * 3600);
   const cutoff = fromOffset(day, 8 * 3600);
   const validCreatedAt = fromOffset(yesterday, 13 * 3600 + 1);
-  await db('routes').where({ id: 3 }).update({
-    departure_at: previousDeparture,
-    order_acceptance_ends_at: fromOffset(yesterday, 11 * 3600),
+  const schedule = (weekdays: number[], departureTime: string, orderAcceptanceEndsTime: string) =>
+    JSON.stringify({ weekdays, departureTime, orderAcceptanceEndsTime });
+  await db('routes').where({ id: 1 }).update({ schedule: schedule([6], '10:00', '08:00') });
+  await db('routes').where({ id: 2 }).update({ schedule: schedule([5], '10:00', '08:00') });
+  await db('routes').where({ id: 3 }).update({ schedule: schedule([5], '13:00', '11:00') });
+  await db('orders').where({ id: 2 }).update({
+    route_departure_unix: day.start.getTime() / 1000 + 10 * 3600,
+    route_acceptance_ends_unix: day.start.getTime() / 1000 + 8 * 3600,
+    created_at: validCreatedAt,
   });
-  await db('routes').where({ id: 1 }).update({
-    departure_at: fromOffset(day, 10 * 3600),
-    order_acceptance_ends_at: cutoff,
-  });
-  await db('orders').where({ id: 2 }).update({ created_at: validCreatedAt });
   await db('dishes').where({ id: 4 }).update({ name: 'ReportMarker' });
 
   const { server, baseUrl } = await startTestServer();
@@ -141,6 +150,20 @@ serialTest('All reports share the selected date, order window and exclusion rule
     await checkReports(true);
     await db('orders').where({ id: 2 }).update({ created_at: previousDeparture });
     await checkReports(false);
+
+    await db('routes').where({ id: 3 }).update({
+      schedule: null,
+      departure_at: previousDeparture,
+      order_acceptance_ends_at: fromOffset(yesterday, 11 * 3600),
+    });
+    await checkReports(false);
+    const priorWeek = getBusinessDayForDate('2026-04-10')!;
+    await db('routes').where({ id: 3 }).update({
+      departure_at: fromOffset(priorWeek, 13 * 3600),
+      order_acceptance_ends_at: fromOffset(priorWeek, 11 * 3600),
+    });
+    await checkReports(true);
+
     await db('orders').where({ id: 2 }).update({ created_at: cutoff });
     await checkReports(false);
     await db('orders').where({ id: 2 }).update({ created_at: validCreatedAt, status: 'cancelled' });
@@ -174,7 +197,7 @@ test('Дневной отчёт сохраняет дату выборки пр�
   let now = midnight - 1;
   const ranges: number[][] = [];
   const moveClockDuringQuery = ({ sql, bindings }: { sql: string; bindings: number[] }) => {
-    if (sql.includes('`orders` as `o`') && sql.includes('`r`.`departure_at`')) {
+    if (sql.includes('`orders` as `o`') && sql.includes('`o`.`route_departure_unix`')) {
       ranges.push(bindings.slice(0, 2).map((seconds) => seconds * 1000));
       now = midnight;
     }
@@ -283,6 +306,45 @@ serialTest('POST /api/reports/test-run/today возвращает демонст
     assert.deepEqual(await db('orders').where({ id: 1 }).first(), before);
   } finally {
     db.off('query', recordWrites);
+    await stopTestServer(server);
+  }
+});
+
+serialTest('Отчёты за день используют сохранённое отправление заказа регулярного рейса', async () => {
+  const { server, baseUrl } = await startTestServer();
+  const reportRows: Array<Array<{ order_id?: number; departure_at?: number | string }>> = [];
+  const recordRows = (rows: typeof reportRows[number], { sql }: { sql: string }) => {
+    if (sql.includes('`orders` as `o`')) reportRows.push(rows);
+  };
+
+  try {
+    const day = getBusinessDay();
+    const todayDeparture = day.start.getTime() / 1000 + 12 * 3600;
+    const futureDeparture = day.end.getTime() / 1000 + 12 * 3600;
+    await db('orders').where({ id: 1 }).update({
+      route_departure_unix: futureDeparture,
+      route_acceptance_ends_unix: futureDeparture - 3600,
+    });
+    await db('orders').where({ id: 3 }).update({
+      route_departure_unix: todayDeparture,
+      route_acceptance_ends_unix: todayDeparture - 3600,
+      created_at: db.raw('FROM_UNIXTIME(?)', [day.start.getTime() / 1000 + 3600]),
+    });
+
+    db.on('query-response', recordRows);
+    for (const name of ['orders', 'labels']) {
+      await assertPdfResponse(await fetch(`${baseUrl}/api/reports/${name}/today.pdf`, {
+        headers: { Authorization: `Bearer ${adminToken()}` },
+      }));
+    }
+
+    assert.equal(reportRows.length, 2);
+    for (const rows of reportRows) {
+      assert.deepEqual([...new Set(rows.map((row) => row.order_id))], [2, 3]);
+      assert.equal(Number(rows.find((row) => row.order_id === 3)?.departure_at), todayDeparture);
+    }
+  } finally {
+    db.off('query-response', recordRows);
     await stopTestServer(server);
   }
 });

@@ -2,8 +2,11 @@ import { NextFunction, Response } from 'express';
 import db from '../db/knex';
 import { AppError } from '../errors/AppError';
 import { AuthRequest } from '../middleware/authMiddleware';
+import { RouteTimingRow } from '../models/route.model';
 import { BUSINESS_TIME_ZONE, BusinessDay, getBusinessDay, getBusinessDayForDate } from '../utils/businessTime';
 import { applyReportFont, createPdfBuffer, createZipArchive, sendPdf, sendZip } from '../utils/reportFiles';
+import { routeTimingColumns } from '../utils/routeQueries';
+import { resolveRouteOccurrence } from '../utils/routeSchedule';
 import { requireAuthenticatedUser } from '../utils/userQueries';
 
 type TodayOrderRow = {
@@ -98,8 +101,6 @@ const formatTime = (value: Date): string =>
     minute: '2-digit',
   }).format(value);
 
-const sqlTimestamp = (value: Date) => db.raw('FROM_UNIXTIME(?)', [value.getTime() / 1000]);
-
 const formatMoney = (cents: number): string => `${(cents / 100).toFixed(2)} \u20bd`;
 
 const ensurePageSpace = (doc: PDFKit.PDFDocument, minY: number) => {
@@ -111,14 +112,15 @@ const ensurePageSpace = (doc: PDFKit.PDFDocument, minY: number) => {
 
 const reportOrdersQuery = async ({ start, end }: BusinessDay) => {
   const yesterday = getBusinessDay(new Date(start.getTime() - 1));
-  const previousRoute = await db('routes')
-    .select(db.raw('UNIX_TIMESTAMP(departure_at) as departure_seconds'))
-    .whereNull('deleted_at')
-    .where('departure_at', '>=', sqlTimestamp(yesterday.start))
-    .where('departure_at', '<', sqlTimestamp(start))
-    .orderBy('departure_at', 'desc')
-    .first();
-  const lowerBound = previousRoute ? new Date(Number(previousRoute.departure_seconds) * 1000) : start;
+  const routes = await db<RouteTimingRow>('routes').whereNull('deleted_at')
+    .select(...routeTimingColumns(db, 'routes'));
+  let lastDeparture: Date | undefined;
+  for (const route of routes) {
+    const { departureAt } = resolveRouteOccurrence(route, yesterday.start);
+    if (departureAt >= yesterday.start && departureAt < start && (!lastDeparture || departureAt > lastDeparture)) {
+      lastDeparture = departureAt;
+    }
+  }
 
   const query = db('orders as o')
     .join('companies as c', 'c.id', 'o.company_id')
@@ -128,10 +130,10 @@ const reportOrdersQuery = async ({ start, end }: BusinessDay) => {
     .whereNull('c.deleted_at')
     .whereNull('u.deleted_at')
     .whereNull('r.deleted_at')
-    .where('r.departure_at', '>=', sqlTimestamp(start))
-    .where('r.departure_at', '<', sqlTimestamp(end))
-    .where('o.created_at', previousRoute ? '>' : '>=', sqlTimestamp(lowerBound))
-    .where('o.created_at', '<', db.ref('r.order_acceptance_ends_at'))
+    .where('o.route_departure_unix', '>=', start.getTime() / 1000)
+    .where('o.route_departure_unix', '<', end.getTime() / 1000)
+    .where('o.created_at', lastDeparture ? '>' : '>=', db.raw('FROM_UNIXTIME(?)', [(lastDeparture ?? start).getTime() / 1000]))
+    .where('o.created_at', '<', db.raw('FROM_UNIXTIME(??)', ['o.route_acceptance_ends_unix']))
     .whereNot('o.status', 'cancelled');
   return { query };
 };
@@ -151,7 +153,7 @@ const loadReportOrders = async (day: BusinessDay): Promise<TodayOrderRow[]> => {
       'u.full_name as user_name',
       'r.id as route_id',
       'r.name as route_name',
-      db.raw('UNIX_TIMESTAMP(r.departure_at) as departure_at'),
+      'o.route_departure_unix as departure_at',
       'd.name as dish_name',
       'oi.qty',
       'oi.base_price_cents',
@@ -159,7 +161,7 @@ const loadReportOrders = async (day: BusinessDay): Promise<TodayOrderRow[]> => {
       'oi.discounted_qty',
       'oi.line_total_cents'
     )
-    .orderBy('r.departure_at', 'asc')
+    .orderBy('o.route_departure_unix', 'asc')
     .orderBy('c.name', 'asc')
     .orderBy('u.full_name', 'asc')
     .orderBy('o.id', 'asc')
@@ -226,10 +228,11 @@ const aggregateOrdersByCompany = (rows: TodayOrderRow[]): CompanyOrders[] => {
 };
 
 const aggregateOrdersByRoute = (rows: TodayOrderRow[]): RouteOrders[] => {
-  const routes = new Map<number, RouteOrders>();
+  const routes = new Map<string, RouteOrders>();
 
   for (const row of rows) {
-    const route = routes.get(row.route_id) ?? {
+    const occurrenceKey = `${row.route_id}:${row.departure_at.getTime()}`;
+    const route = routes.get(occurrenceKey) ?? {
       routeId: row.route_id,
       routeName: row.route_name,
       departureAt: row.departure_at,
@@ -269,7 +272,7 @@ const aggregateOrdersByRoute = (rows: TodayOrderRow[]): RouteOrders[] => {
       });
     }
 
-    routes.set(row.route_id, route);
+    routes.set(occurrenceKey, route);
   }
 
   return Array.from(routes.values());
